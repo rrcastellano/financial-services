@@ -127,6 +127,7 @@ export default function TenYearPlan() {
   });
 
   const [loadingData, setLoadingData] = useState(false);
+  const [syncFeedback, setSyncFeedback] = useState(null);
   const [lastSyncTime, setLastSyncTime] = useState(() => {
     return localStorage.getItem('fsi_tenyearplan_last_sync') || '27/08/2026 às 16:25';
   });
@@ -183,9 +184,15 @@ export default function TenYearPlan() {
   };
 
   // Busca dados atualizados do Supabase sob demanda
-  const handleSyncSupabase = async () => {
+  const handleSyncSupabase = async (forceClean = false) => {
     setLoadingData(true);
+    setSyncFeedback(null);
+    const safetyTimer = setTimeout(() => setLoadingData(false), 15000);
     try {
+      if (forceClean) {
+        localStorage.removeItem('fsi_tenyearplan_cache');
+        localStorage.removeItem('fsi_tenyearplan_last_sync');
+      }
       const res = await fetchTenYearPlanData(true);
       if (res && res.success) {
         if (!res.historicalProgression || res.historicalProgression.length === 0) {
@@ -193,10 +200,15 @@ export default function TenYearPlan() {
         }
         setBaselineData(res);
         setLastSyncTime(res.formattedTimestamp);
+        setSyncFeedback({ success: true, message: `Sincronizado! (${res.historicalProgression.length} meses carregados)` });
+        setTimeout(() => setSyncFeedback(null), 4000);
       }
     } catch (e) {
       console.warn('[TenYearPlan] Erro ao sincronizar:', e);
+      setSyncFeedback({ success: false, message: `Falha na sincronização: ${e.message}` });
+      setTimeout(() => setSyncFeedback(null), 5000);
     } finally {
+      clearTimeout(safetyTimer);
       setLoadingData(false);
     }
   };
@@ -838,7 +850,7 @@ export default function TenYearPlan() {
           </button>
 
           <button
-            onClick={handleSyncSupabase}
+            onClick={() => handleSyncSupabase(false)}
             className="btn btn-primary"
             style={styles.syncBtn}
             disabled={loadingData}
@@ -847,17 +859,51 @@ export default function TenYearPlan() {
             <Database size={14} className={loadingData ? 'spin-animation' : ''} />
             <span>{loadingData ? 'Sincronizando...' : 'Sincronizar Supabase'}</span>
           </button>
+
+          <button
+            onClick={() => {
+              if (window.confirm('Deseja limpar o cache local do Plano de 10 Anos e forçar a busca de todos os dados do Supabase?')) {
+                handleSyncSupabase(true);
+              }
+            }}
+            className="btn btn-secondary"
+            style={{
+              height: '38px',
+              gap: 6,
+              background: 'rgba(239, 68, 68, 0.12)',
+              borderColor: 'rgba(239, 68, 68, 0.35)',
+              color: '#fca5a5'
+            }}
+            disabled={loadingData}
+            title="Limpa o cache do Plano de 10 Anos e busca novamente todos os registros históricos"
+          >
+            <RotateCcw size={14} className={loadingData ? 'spin-animation' : ''} />
+            <span>Limpar Cache & Forçar</span>
+          </button>
         </div>
       </div>
 
       {/* Database Status Banner */}
       <div style={styles.statusBar} className="glass-panel">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <span style={styles.statusDot}></span>
           <span style={{ fontWeight: '600', color: '#10b981' }}>Base de Ativos:</span>
           <span>Renda Fixa + Renda Variável (Brasil e EUA)</span>
           <span style={styles.tagMuted}>Mês Ref: {baselineData.latestMonth}</span>
           <span style={{ color: '#94a3b8', fontSize: '11px' }}>({fullHistory.length} meses históricos carregados)</span>
+          {syncFeedback && (
+            <span style={{
+              fontSize: '11px',
+              padding: '2px 8px',
+              borderRadius: '4px',
+              background: syncFeedback.success ? 'rgba(16, 185, 129, 0.2)' : 'rgba(239, 68, 68, 0.2)',
+              color: syncFeedback.success ? '#34d399' : '#f87171',
+              border: `1px solid ${syncFeedback.success ? 'rgba(16, 185, 129, 0.4)' : 'rgba(239, 68, 68, 0.4)'}`,
+              fontWeight: '600'
+            }}>
+              {syncFeedback.message}
+            </span>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, fontSize: '12px', color: '#94a3b8' }}>
           <span>Última Sincronização: <strong style={{ color: '#ffffff', fontFamily: 'monospace' }}>{lastSyncTime}</strong></span>

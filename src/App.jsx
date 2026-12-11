@@ -16,7 +16,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 import PortfolioTracker from './components/PortfolioTracker';
 import RiskGuardian from './components/RiskGuardian';
 import TenYearPlan from './components/TenYearPlan';
-import { testSupabaseConnection } from './utils/supabaseClient';
+import { testSupabaseConnection, clearLocalPortfolioDatabase } from './utils/supabaseClient';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState(() => {
@@ -98,20 +98,27 @@ export default function App() {
 
   // Forceful API Connection Migration & Pre-populating of real keys on mount
   React.useEffect(() => {
+    // 1. One-time clean reset of contaminated local base to force clean Supabase sync
+    const CLEAN_SYNC_FLAG = 'fsi_force_clean_resync_v5';
+    if (!localStorage.getItem(CLEAN_SYNC_FLAG)) {
+      clearLocalPortfolioDatabase();
+      localStorage.setItem(CLEAN_SYNC_FLAG, 'true');
+    }
+
     const keys = {
       fsi_api_key: import.meta.env.VITE_GEMINI || '',
       fsi_gemini_api_key: import.meta.env.VITE_GEMINI || '',
       fsi_finnhub_api_key: import.meta.env.VITE_FINHUB || '',
       fsi_twelvedata_api_key: import.meta.env.VITE_TWELVEDATA || '',
       fsi_brapi_api_key: import.meta.env.VITE_BRAPI || '',
-      fsi_supabase_url: import.meta.env.VITE_SUPABASE_URL || 'https://hdcwkoketvqbxzdlpcaw.supabase.co',
-      fsi_supabase_key: import.meta.env.VITE_SUPABASE_KEY || 'sb_publishable_dtvL2ls9DXYmegFvdjcqDQ_mcTPDb_J'
+      fsi_supabase_url: 'https://hdcwkoketvqbxzdlpcaw.supabase.co',
+      fsi_supabase_key: 'sb_publishable_dtvL2ls9DXYmegFvdjcqDQ_mcTPDb_J'
     };
 
-    // Pre-populate keys if empty, unset, or contain the old leaked/expired keys, or if supabase key is secret
+    // Pre-populate keys if empty, unset, or contain the old leaked/expired keys, or if supabase key is secret/corrupted
     Object.entries(keys).forEach(([key, val]) => {
       const current = localStorage.getItem(key);
-      if (!current || current === 'undefined' || current === '' || current === 'AIzaSyA1xH6yLCDnzb4DQTakG-QL04HHV_5JNN8' || current === 'AIzaSyBLs097x8ty9nuj5sJYtp_7FOq5xLt-Mnw' || (key === 'fsi_supabase_key' && current.startsWith('sb_secret_'))) {
+      if (!current || current === 'undefined' || current === '' || current === 'AIzaSyA1xH6yLCDnzb4DQTakG-QL04HHV_5JNN8' || current === 'AIzaSyBLs097x8ty9nuj5sJYtp_7FOq5xLt-Mnw' || (key === 'fsi_supabase_key' && (current.startsWith('sb_secret_') || current.length < 30)) || (key === 'fsi_supabase_url' && (current.includes('localhost') || current.includes('127.0.0.1')))) {
         localStorage.setItem(key, val);
       }
     });

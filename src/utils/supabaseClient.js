@@ -10,7 +10,8 @@ export function getSupabaseConfig() {
   const defaultKey = import.meta.env.VITE_SUPABASE_KEY || 'sb_publishable_dtvL2ls9DXYmegFvdjcqDQ_mcTPDb_J';
 
   let url = localStorage.getItem('fsi_supabase_url');
-  if (!url || url === 'undefined' || url.trim() === '') {
+  // Auto-healing: se a URL for vazia, inválida ou apontar para localhost/127.0.0.1, restaura a oficial do Supabase
+  if (!url || url === 'undefined' || url.trim() === '' || url.includes('localhost') || url.includes('127.0.0.1')) {
     url = defaultUrl;
     localStorage.setItem('fsi_supabase_url', url);
   }
@@ -26,47 +27,143 @@ export function getSupabaseConfig() {
 }
 
 /**
- * Executa uma requisição segura com fallback para o proxy Vite se disponível
+ * Limpa completamente a base de dados local, caches e histórico em localStorage,
+ * restaurando as credenciais de fábrica do Supabase para forçar um novo sincronismo limpo.
  */
-export async function supabaseFetch(path) {
+export function clearLocalPortfolioDatabase() {
+  const keysToRemove = [
+    'fsi_user_portfolio_ledger_us',
+    'fsi_user_portfolio_ledger_br',
+    'fsi_user_portfolio_ledger',
+    'fsi_portfolio_fixed_income',
+    'fsi_cash_tastytrade',
+    'fsi_cash_avenue',
+    'fsi_usd_to_brl',
+    'fsi_selected_portfolio_month',
+    'fsi_supabase_ref_month',
+    'fsi_available_months',
+    'fsi_supabase_last_sync_datetime',
+    'fsi_supabase_last_sync',
+    'fsi_tenyearplan_cache',
+    'fsi_tenyearplan_last_sync',
+    'fsi_prices_cache',
+    'fsi_metadata_cache',
+    'fsi_companies_cache',
+    'fsi_last_used_provider'
+  ];
+
+  keysToRemove.forEach(k => {
+    try {
+      localStorage.removeItem(k);
+    } catch (e) {
+      // Ignored
+    }
+  });
+
+  // Restaura estritamente a URL e a Chave Publishable oficiais do Supabase
+  const defaultUrl = 'https://hdcwkoketvqbxzdlpcaw.supabase.co';
+  const defaultKey = 'sb_publishable_dtvL2ls9DXYmegFvdjcqDQ_mcTPDb_J';
+  try {
+    localStorage.setItem('fsi_supabase_url', defaultUrl);
+    localStorage.setItem('fsi_supabase_key', defaultKey);
+  } catch (e) {
+    // Ignored
+  }
+
+  console.log('[Supabase Client] Base local e caches removidos com sucesso. Credenciais do Supabase restauradas.');
+}
+
+/**
+ * Executa uma requisição segura com fallback para o proxy Vite se disponível,
+ * dotada de controle estrito de timeout (10s) para evitar travamento infinito no navegador.
+ */
+export async function supabaseFetch(path, options = {}) {
   const { url, key } = getSupabaseConfig();
   if (!url || !key) {
     throw new Error('Supabase URL ou Chave não configuradas.');
   }
 
-  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  let cleanPath = (path || '').trim();
+  if (!cleanPath.startsWith('/')) {
+    cleanPath = `/${cleanPath}`;
+  }
+  // Normalização automática: assegura que rotas de dados incluam o prefixo obrigatório /rest/v1
+  if (!cleanPath.startsWith('/rest/v1/')) {
+    cleanPath = `/rest/v1${cleanPath}`;
+  }
+
   const directUrl = `${url}${cleanPath}`;
   const proxyUrl = `/api-proxy/sb${cleanPath}`;
 
   const headers = {
     'apikey': key,
     'Authorization': `Bearer ${key}`,
-    'Content-Type': 'application/json'
+    'Content-Type': 'application/json',
+    ...(options.headers || {})
   };
 
-  // Tenta proxy do Vite primeiro (se em ambiente de browser)
+  const timeoutMs = options.timeout || 10000;
+
+  // 1. Tenta proxy do Vite primeiro (se em ambiente de browser)
   if (typeof window !== 'undefined') {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(proxyUrl, { headers });
+      const res = await fetch(proxyUrl, {
+        ...options,
+        headers,
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+
       if (res.ok) {
         return await res.json();
       }
+
+      const errText = await res.text().catch(() => '');
       if (res.status === 401 || res.status === 403) {
-        const errText = await res.text();
         throw new Error(`Erro de autenticação Supabase (${res.status}): ${errText}`);
       }
+      if (res.status >= 400 && res.status < 500) {
+        throw new Error(`Erro Supabase (${res.status}): ${errText}`);
+      }
+
+      console.warn(`[Supabase Client] Proxy retornou status ${res.status}, tentando URL direta...`);
     } catch (proxyErr) {
-      console.warn('[Supabase Client] Proxy fetch falhou, tentando URL direta...', proxyErr.message);
+      clearTimeout(timeoutId);
+      if (proxyErr.name === 'AbortError') {
+        console.warn(`[Supabase Client] Timeout no proxy (${timeoutMs}ms), tentando chamada direta...`);
+      } else if (proxyErr.message && proxyErr.message.includes('Erro')) {
+        throw proxyErr;
+      } else {
+        console.warn('[Supabase Client] Proxy fetch falhou, tentando URL direta...', proxyErr.message);
+      }
     }
   }
 
-  // Fallback para URL direta
-  const directRes = await fetch(directUrl, { headers });
-  if (!directRes.ok) {
-    const errText = await directRes.text();
-    throw new Error(`Erro Supabase (${directRes.status}): ${errText}`);
+  // 2. Fallback para URL direta com timeout estrito
+  const directController = new AbortController();
+  const directTimeoutId = setTimeout(() => directController.abort(), timeoutMs);
+  try {
+    const directRes = await fetch(directUrl, {
+      ...options,
+      headers,
+      signal: directController.signal
+    });
+    clearTimeout(directTimeoutId);
+
+    if (!directRes.ok) {
+      const errText = await directRes.text().catch(() => '');
+      throw new Error(`Erro Supabase (${directRes.status}): ${errText}`);
+    }
+    return await directRes.json();
+  } catch (directErr) {
+    clearTimeout(directTimeoutId);
+    if (directErr.name === 'AbortError') {
+      throw new Error(`Tempo limite esgotado (${timeoutMs / 1000}s) ao comunicar com o banco de dados Supabase.`);
+    }
+    throw directErr;
   }
-  return await directRes.json();
 }
 
 /**
@@ -122,73 +219,105 @@ export function isUsInstitution(instituicaoStr) {
 }
 
 /**
- * Carrega a carteira mais recente do Supabase com:
+ * Formata 'MM/YYYY' para visual amigável (ex: '08/2026' -> 'Ago/2026')
+ */
+export function formatMonthName(mesAnoStr) {
+  if (!mesAnoStr || typeof mesAnoStr !== 'string') return '';
+  const [m, y] = mesAnoStr.split('/');
+  const monthMap = {
+    '01': 'Jan', '02': 'Fev', '03': 'Mar', '04': 'Abr', '05': 'Mai', '06': 'Jun',
+    '07': 'Jul', '08': 'Ago', '09': 'Set', '10': 'Out', '11': 'Nov', '12': 'Dez'
+  };
+  return `${monthMap[m] || m}/${y}`;
+}
+
+/**
+ * Busca todos os meses distintos disponíveis no Supabase
+ */
+export async function fetchAvailableMonths() {
+  try {
+    const recentRows = await supabaseFetch(
+      '/rest/v1/investimentos_posicoes?select=mes_ano&order=id.desc&limit=2000'
+    );
+    if (Array.isArray(recentRows) && recentRows.length > 0) {
+      const monthSet = new Set();
+      recentRows.forEach(r => {
+        if (r.mes_ano && r.mes_ano.trim()) {
+          monthSet.add(r.mes_ano.trim());
+        }
+      });
+      const sorted = Array.from(monthSet).sort((a, b) => parseMesAnoScore(b) - parseMesAnoScore(a));
+      if (sorted.length > 0) return sorted;
+    }
+  } catch (e) {
+    console.warn('[Supabase Client] Falha ao listar meses disponíveis:', e.message);
+  }
+  return [
+    '09/2026', '08/2026', '07/2026', '06/2026', '05/2026', '04/2026', '03/2026', '02/2026', '01/2026',
+    '12/2025', '11/2025', '10/2025', '09/2025', '08/2025', '07/2025', '06/2025', '05/2025', '04/2025', '03/2025', '02/2025', '01/2025',
+    '12/2024', '11/2024', '10/2024', '09/2024', '08/2024'
+  ];
+}
+
+/**
+ * Carrega a carteira do Supabase para um mês específico ou para o mês mais recente:
  * 1. Posições estritas de Renda Variável (Ações, FIIs, ETFs, FiAgros)
  * 2. Saldos de Caixa (Avenue e TastyTrade)
  * 3. Proventos acumulados por ticker
  * 4. Taxa de câmbio PTAX do período
+ * 5. Lista de meses disponíveis para filtragem
  */
-export async function fetchLatestPortfolioData() {
-  // 1. Identificar o mês mais recente disponível em investimentos_posicoes
-  // Consultamos registros com limite suficiente para cobrir os meses mais recentes
-  const recentRows = await supabaseFetch(
-    '/rest/v1/investimentos_posicoes?select=mes_ano&order=id.desc&limit=300'
-  );
+export async function fetchLatestPortfolioData(targetMonth = null, forceLatest = false) {
+  // 1. Identificar os meses disponíveis e o mês a ser carregado
+  const availableMonths = await fetchAvailableMonths();
+  const latestMonthAvailable = availableMonths[0] || '09/2026';
 
-  if (!Array.isArray(recentRows) || recentRows.length === 0) {
-    throw new Error('Nenhuma posição encontrada na tabela investimentos_posicoes.');
+  let selectedMonth = targetMonth;
+  if (!selectedMonth && !forceLatest) {
+    selectedMonth = localStorage.getItem('fsi_selected_portfolio_month');
+  }
+  if (!selectedMonth || !availableMonths.includes(selectedMonth) || forceLatest) {
+    selectedMonth = latestMonthAvailable;
   }
 
-  // Encontra o maior mes_ano cronológico
-  let latestMonth = '';
-  let highestScore = -1;
+  // 2. Buscar posições, proventos e taxa de câmbio em paralelo com resiliência total
+  const positionsUrl = `/rest/v1/investimentos_posicoes?mes_ano=eq.${encodeURIComponent(selectedMonth)}&select=*`;
+  const proventosUrl = '/rest/v1/investimentos_proventos?select=ticker,valor_liquido_brl,valor_liquido_usd';
+  const taxasUrl = `/rest/v1/taxas_cambio?mes_ano=eq.${encodeURIComponent(selectedMonth)}&select=taxa_usd_brl&limit=1`;
 
-  for (const row of recentRows) {
-    if (row.mes_ano) {
-      const score = parseMesAnoScore(row.mes_ano);
-      if (score > highestScore) {
-        highestScore = score;
-        latestMonth = row.mes_ano;
-      }
-    }
+  const [posResult, provResult, taxasResult] = await Promise.allSettled([
+    supabaseFetch(positionsUrl),
+    supabaseFetch(proventosUrl),
+    supabaseFetch(taxasUrl)
+  ]);
+
+  if (posResult.status !== 'fulfilled' || !Array.isArray(posResult.value)) {
+    throw new Error(posResult.reason?.message || 'Falha ao carregar posições da tabela investimentos_posicoes');
   }
+  const positions = posResult.value;
 
-  if (!latestMonth) {
-    throw new Error('Não foi possível determinar o mês de referência mais recente.');
-  }
-
-  // 2. Buscar todas as posições do mês mais recente
-  const positionsUrl = `/rest/v1/investimentos_posicoes?mes_ano=eq.${encodeURIComponent(latestMonth)}&select=*`;
-  const positions = await supabaseFetch(positionsUrl);
-
-  // 3. Buscar proventos históricos para calcular dividendos acumulados por ticker
+  // 3. Processar proventos históricos se disponíveis
   let dividendsByTicker = {};
-  try {
-    const proventos = await supabaseFetch('/rest/v1/investimentos_proventos?select=ticker,valor_liquido_brl,valor_liquido_usd');
-    if (Array.isArray(proventos)) {
-      for (const p of proventos) {
-        const ticker = (p.ticker || '').trim().toUpperCase();
-        if (!ticker) continue;
-        if (!dividendsByTicker[ticker]) {
-          dividendsByTicker[ticker] = { brl: 0, usd: 0 };
-        }
-        dividendsByTicker[ticker].brl += parseFloat(p.valor_liquido_brl) || 0;
-        dividendsByTicker[ticker].usd += parseFloat(p.valor_liquido_usd) || 0;
+  if (provResult.status === 'fulfilled' && Array.isArray(provResult.value)) {
+    for (const p of provResult.value) {
+      const ticker = (p.ticker || '').trim().toUpperCase();
+      if (!ticker) continue;
+      if (!dividendsByTicker[ticker]) {
+        dividendsByTicker[ticker] = { brl: 0, usd: 0 };
       }
+      dividendsByTicker[ticker].brl += parseFloat(p.valor_liquido_brl) || 0;
+      dividendsByTicker[ticker].usd += parseFloat(p.valor_liquido_usd) || 0;
     }
-  } catch (err) {
-    console.warn('[Supabase Client] Não foi possível carregar proventos acumulados:', err.message);
+  } else if (provResult.status === 'rejected') {
+    console.warn('[Supabase Client] Proventos acumulados não puderam ser carregados:', provResult.reason?.message);
   }
 
-  // 4. Buscar taxa de câmbio PTAX do mês
+  // 4. Processar taxa de câmbio PTAX
   let exchangeRate = null;
-  try {
-    const taxas = await supabaseFetch(`/rest/v1/taxas_cambio?mes_ano=eq.${encodeURIComponent(latestMonth)}&select=taxa_usd_brl&limit=1`);
-    if (Array.isArray(taxas) && taxas.length > 0 && taxas[0].taxa_usd_brl) {
-      exchangeRate = parseFloat(taxas[0].taxa_usd_brl);
-    }
-  } catch (err) {
-    console.warn('[Supabase Client] Não foi possível carregar taxa de câmbio:', err.message);
+  if (taxasResult.status === 'fulfilled' && Array.isArray(taxasResult.value) && taxasResult.value[0]?.taxa_usd_brl) {
+    exchangeRate = parseFloat(taxasResult.value[0].taxa_usd_brl);
+  } else if (taxasResult.status === 'rejected') {
+    console.warn('[Supabase Client] Taxa de câmbio não pôde ser carregada:', taxasResult.reason?.message);
   }
 
   // 5. Processamento dos dados:
@@ -316,7 +445,8 @@ export async function fetchLatestPortfolioData() {
 
   return {
     success: true,
-    latestMonth,
+    latestMonth: selectedMonth,
+    availableMonths,
     ledgerUs,
     ledgerBr,
     fixedIncome,
@@ -354,7 +484,7 @@ export async function fetchTenYearPlanData(forceRefresh = false) {
   for (let offset = 0; offset < 5000; offset += 1000) {
     try {
       const batch = await supabaseFetch(
-        `investimentos_posicoes?select=mes_ano,tipo,instituicao,ticker,valor_mercado_brl&order=id.asc&limit=1000&offset=${offset}`
+        `/rest/v1/investimentos_posicoes?select=mes_ano,tipo,instituicao,ticker,valor_mercado_brl&order=id.asc&limit=1000&offset=${offset}`
       );
       if (!Array.isArray(batch) || batch.length === 0) break;
       allRows.push(...batch);

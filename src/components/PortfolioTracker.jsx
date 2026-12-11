@@ -29,10 +29,13 @@ import {
   Sparkles,
   Layers,
   Database,
-  Target
+  Target,
+  Calendar,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 import { fetchCompanyData, updateLivePricesCache, formatDateTime, fetchCompanyFundamentalsViaGemini, REAL_TICKERS, safeGeminiGenerateContent } from '../utils/financeApi';
-import { fetchLatestPortfolioData } from '../utils/supabaseClient';
+import { fetchLatestPortfolioData, formatMonthName, fetchAvailableMonths, clearLocalPortfolioDatabase } from '../utils/supabaseClient';
 import { evaluatePortfolioTargets } from '../utils/tenYearPlanTargets';
 
 // Helper to robustly parse JSON from Gemini AI, removing code blocks and trailing explanations or non-whitespace garbage
@@ -889,9 +892,26 @@ export default function PortfolioTracker({
       : <span style={{ color: '#38bdf8', marginLeft: 4, fontSize: '10px' }}>▼</span>;
   };
 
-  // Supabase Backend Sync States (Modo Sob Demanda / Manual)
+  // Supabase Backend Sync States (Modo Sob Demanda / Manual com Filtro de Mês/Ano)
   const [isSyncingSupabase, setIsSyncingSupabase] = useState(false);
-  const [supabaseRefMonth, setSupabaseRefMonth] = useState(() => localStorage.getItem('fsi_supabase_ref_month') || '');
+  const [selectedMonth, setSelectedMonth] = useState(() => {
+    return localStorage.getItem('fsi_selected_portfolio_month') || localStorage.getItem('fsi_supabase_ref_month') || '08/2026';
+  });
+  const [availableMonths, setAvailableMonths] = useState(() => {
+    try {
+      const cached = localStorage.getItem('fsi_available_months');
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch (e) {}
+    return [
+      '09/2026', '08/2026', '07/2026', '06/2026', '05/2026', '04/2026', '03/2026', '02/2026', '01/2026',
+      '12/2025', '11/2025', '10/2025', '09/2025', '08/2025', '07/2025', '06/2025', '05/2025', '04/2025', '03/2025', '02/2025', '01/2025',
+      '12/2024', '11/2024', '10/2024', '09/2024', '08/2024'
+    ];
+  });
+  const [supabaseRefMonth, setSupabaseRefMonth] = useState(() => localStorage.getItem('fsi_supabase_ref_month') || '08/2026');
   const [supabaseLastSync, setSupabaseLastSync] = useState(() => {
     return localStorage.getItem('fsi_supabase_last_sync_datetime') || localStorage.getItem('fsi_supabase_last_sync') || '';
   });
@@ -1173,11 +1193,25 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
   }, [fixedIncomeList]);
 
   // Função principal de sincronização com o Supabase (Finance) - Renda Variável & Renda Fixa
-  const syncFromSupabase = React.useCallback(async (isManual = false) => {
+  const syncFromSupabase = React.useCallback(async (isManual = false, monthToFetch = null, forceClean = false) => {
     setIsSyncingSupabase(true);
     setSupabaseSyncError('');
+    // Timer de segurança de 15s para garantir que o estado de loading jamais trave no frontend
+    const safetyTimer = setTimeout(() => {
+      setIsSyncingSupabase(false);
+    }, 15000);
+
     try {
-      const data = await fetchLatestPortfolioData();
+      if (forceClean) {
+        clearLocalPortfolioDatabase();
+        setLedgerUs({});
+        setLedgerBr({});
+        setFixedIncomeList([]);
+        setAvailableMonths([]);
+      }
+
+      const targetMonth = forceClean ? null : (monthToFetch || selectedMonth);
+      const data = await fetchLatestPortfolioData(targetMonth, forceClean);
       if (data && data.success) {
         setLedgerUs(data.ledgerUs);
         setLedgerBr(data.ledgerBr);
@@ -1202,7 +1236,15 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
           localStorage.setItem('fsi_usd_to_brl', String(data.exchangeRate));
         }
 
+        // Atualiza lista de meses disponíveis se retornada
+        if (data.availableMonths && data.availableMonths.length > 0) {
+          setAvailableMonths(data.availableMonths);
+          localStorage.setItem('fsi_available_months', JSON.stringify(data.availableMonths));
+        }
+
+        setSelectedMonth(data.latestMonth);
         setSupabaseRefMonth(data.latestMonth);
+        localStorage.setItem('fsi_selected_portfolio_month', data.latestMonth);
         localStorage.setItem('fsi_supabase_ref_month', data.latestMonth);
 
         const formattedTime = data.formattedTimestamp || `${new Date().toLocaleDateString('pt-BR')} às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
@@ -1220,7 +1262,7 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
 
         if (isManual) {
           const rfCount = data.fixedIncome?.length || 0;
-          setSuccessMessage(`Supabase sincronizado com sucesso! Mês: ${data.latestMonth} (${data.totalAssetsCount} ativos: ${Object.keys(data.ledgerUs).length} EUA, ${Object.keys(data.ledgerBr).length} RV BR, ${rfCount} Renda Fixa)`);
+          setSuccessMessage(`Supabase sincronizado com sucesso para o mês ${formatMonthName(data.latestMonth)} (${data.latestMonth})! (${data.totalAssetsCount} ativos: ${Object.keys(data.ledgerUs).length} EUA, ${Object.keys(data.ledgerBr).length} RV BR, ${rfCount} Renda Fixa)`);
           setTimeout(() => setSuccessMessage(''), 4000);
         }
       }
@@ -1228,19 +1270,55 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
       console.warn('[PortfolioTracker] Falha na sincronização Supabase:', err.message);
       setSupabaseSyncError(err.message);
       if (isManual) {
-        setErrorMessage(`Falha ao conectar com Supabase: ${err.message}`);
+        setErrorMessage(`Falha ao sincronizar com Supabase: ${err.message}`);
         setTimeout(() => setErrorMessage(''), 5000);
       }
     } finally {
+      clearTimeout(safetyTimer);
       setIsSyncingSupabase(false);
     }
-  }, []);
+  }, [selectedMonth]);
 
-  // Sincronização estritamente sob demanda / manual (sem chamadas automáticas na montagem)
+  // Handler para troca de mês de referência
+  const handleMonthChange = (newMonth) => {
+    if (!newMonth || newMonth === selectedMonth) return;
+    setSelectedMonth(newMonth);
+    localStorage.setItem('fsi_selected_portfolio_month', newMonth);
+    syncFromSupabase(true, newMonth);
+  };
+
+  const handlePrevMonth = () => {
+    const idx = availableMonths.indexOf(selectedMonth);
+    if (idx < availableMonths.length - 1 && idx !== -1) {
+      handleMonthChange(availableMonths[idx + 1]);
+    }
+  };
+
+  const handleNextMonth = () => {
+    const idx = availableMonths.indexOf(selectedMonth);
+    if (idx > 0) {
+      handleMonthChange(availableMonths[idx - 1]);
+    }
+  };
+
+  // Se não houver sincronização prévia salva, sincroniza automaticamente
+  useEffect(() => {
+    const hasSync = localStorage.getItem('fsi_supabase_last_sync_datetime') || localStorage.getItem('fsi_supabase_last_sync');
+    if (!hasSync) {
+      syncFromSupabase(false, null, true);
+    }
+  }, [syncFromSupabase]);
+
+  // Listeners para sincronização disparada por eventos externos
   useEffect(() => {
     const handleSbUpdated = () => syncFromSupabase(true);
+    const handleDbReset = () => syncFromSupabase(true, null, true);
     window.addEventListener('fsi_supabase_updated', handleSbUpdated);
-    return () => window.removeEventListener('fsi_supabase_updated', handleSbUpdated);
+    window.addEventListener('fsi_database_reset', handleDbReset);
+    return () => {
+      window.removeEventListener('fsi_supabase_updated', handleSbUpdated);
+      window.removeEventListener('fsi_database_reset', handleDbReset);
+    };
   }, [syncFromSupabase]);
 
   const handleRefreshPrices = async () => {
@@ -1691,6 +1769,18 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
         setLedgerBr(updated);
       } else if (activePortfolio === 'RF') {
         setFixedIncomeList(prev => prev.filter(item => item.codigo !== symbol && item.titulo !== symbol));
+      } else if (activePortfolio === 'GLOBAL') {
+        if (ledgerUs[symbol]) {
+          const updated = { ...ledgerUs };
+          delete updated[symbol];
+          setLedgerUs(updated);
+        }
+        if (ledgerBr[symbol]) {
+          const updated = { ...ledgerBr };
+          delete updated[symbol];
+          setLedgerBr(updated);
+        }
+        setFixedIncomeList(prev => prev.filter(item => item.codigo !== symbol && item.titulo !== symbol));
       }
     }
   };
@@ -2017,8 +2107,10 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
       rvBr,
       rfBr,
       totalBrl
+    }, {
+      refMonth: selectedMonth || '08/2026'
     });
-  }, [totalValuationUsNative, USD_TO_BRL, totalValuationBrNative, totalValuationRfNative]);
+  }, [totalValuationUsNative, USD_TO_BRL, totalValuationBrNative, totalValuationRfNative, selectedMonth]);
 
   // Ordenação de holdings ativos
   const sortedHoldings = React.useMemo(() => {
@@ -2555,8 +2647,48 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
             <span>Importar</span>
           </button>
 
+          {/* Seletor Interativo de Mês e Ano de Referência */}
+          <div style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            background: 'rgba(30, 41, 59, 0.75)',
+            border: '1px solid rgba(56, 189, 248, 0.4)',
+            borderRadius: '8px',
+            padding: '0 10px',
+            height: '38px',
+            boxShadow: '0 0 12px rgba(56, 189, 248, 0.15)'
+          }}>
+            <Calendar size={15} color="#38bdf8" />
+            <span style={{ fontSize: '11px', color: '#94a3b8', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+              Mês:
+            </span>
+            <select
+              value={selectedMonth}
+              onChange={(e) => handleMonthChange(e.target.value)}
+              disabled={isSyncingSupabase}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: '#38bdf8',
+                fontSize: '13px',
+                fontWeight: '800',
+                cursor: 'pointer',
+                outline: 'none',
+                fontFamily: 'monospace'
+              }}
+              title="Selecione o mês e ano para filtrar e carregar as posições da carteira"
+            >
+              {availableMonths.map((m) => (
+                <option key={m} value={m} style={{ background: '#0f172a', color: '#f8fafc' }}>
+                  {formatMonthName(m)} ({m})
+                </option>
+              ))}
+            </select>
+          </div>
+
           <button 
-            onClick={() => syncFromSupabase(true)} 
+            onClick={() => syncFromSupabase(true, null, false)} 
             className="btn btn-primary" 
             style={{ 
               height: '38px', 
@@ -2567,10 +2699,31 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
               boxShadow: '0 0 14px rgba(16, 185, 129, 0.3)'
             }}
             disabled={isSyncingSupabase}
-            title="Sincronizar posições de Renda Variável diretamente do Supabase"
+            title={`Sincronizar posições do mês ${selectedMonth} diretamente do Supabase`}
           >
             <Database size={14} className={isSyncingSupabase ? "spin-animation" : ""} />
             <span>{isSyncingSupabase ? "Sincronizando..." : "Sincronizar Supabase"}</span>
+          </button>
+
+          <button 
+            onClick={() => {
+              if (window.confirm('Deseja apagar toda a base local e forçar o sincronismo completo direto com o Supabase?')) {
+                syncFromSupabase(true, null, true);
+              }
+            }} 
+            className="btn btn-secondary" 
+            style={{ 
+              height: '38px', 
+              gap: 6,
+              background: 'rgba(239, 68, 68, 0.12)',
+              borderColor: 'rgba(239, 68, 68, 0.35)',
+              color: '#fca5a5'
+            }}
+            disabled={isSyncingSupabase}
+            title="Apaga a base local e caches para forçar recarregamento integral a partir do Supabase"
+          >
+            <Trash2 size={14} className={isSyncingSupabase ? "spin-animation" : ""} />
+            <span>Limpar Base & Forçar Sync</span>
           </button>
 
           <button 
@@ -2691,7 +2844,7 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
           gap: 10
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
           <span style={{ 
             width: '8px', 
             height: '8px', 
@@ -2702,29 +2855,52 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
           }}></span>
           <span style={{ fontWeight: '600', color: '#10b981' }}>Base de Dados:</span>
           <span>Supabase (Finance) — <strong>Renda Variável & Renda Fixa</strong></span>
-          <span style={{ 
-            background: 'rgba(56, 189, 248, 0.1)', 
-            color: '#38bdf8', 
-            border: '1px solid rgba(56, 189, 248, 0.25)',
-            padding: '2px 8px', 
-            borderRadius: '4px',
-            fontSize: '11px'
-          }}>
-            Cache Permanente Ativo
-          </span>
-          {supabaseRefMonth && (
+          
+          {/* Badge & Navegador de Mês */}
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'rgba(15, 23, 42, 0.6)', padding: '2px 6px', borderRadius: '6px', border: '1px solid rgba(56, 189, 248, 0.25)' }}>
+            <button
+              onClick={handlePrevMonth}
+              disabled={availableMonths.indexOf(selectedMonth) >= availableMonths.length - 1 || isSyncingSupabase}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: availableMonths.indexOf(selectedMonth) < availableMonths.length - 1 ? '#38bdf8' : '#475569',
+                cursor: availableMonths.indexOf(selectedMonth) < availableMonths.length - 1 ? 'pointer' : 'default',
+                padding: '2px 4px',
+                display: 'flex',
+                alignItems: 'center'
+              }}
+              title="Ir para o mês anterior"
+            >
+              <ChevronLeft size={14} />
+            </button>
             <span style={{ 
-              background: 'rgba(16, 185, 129, 0.15)', 
-              color: '#a7f3d0', 
-              border: '1px solid rgba(16, 185, 129, 0.3)',
-              padding: '2px 8px', 
-              borderRadius: '4px',
-              fontSize: '11px',
-              fontWeight: '600'
+              color: '#38bdf8', 
+              fontSize: '11px', 
+              fontWeight: '700',
+              fontFamily: 'monospace',
+              padding: '0 4px'
             }}>
-              Mês Ref: {supabaseRefMonth}
+              📅 {formatMonthName(selectedMonth)} ({selectedMonth})
             </span>
-          )}
+            <button
+              onClick={handleNextMonth}
+              disabled={availableMonths.indexOf(selectedMonth) <= 0 || isSyncingSupabase}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: availableMonths.indexOf(selectedMonth) > 0 ? '#38bdf8' : '#475569',
+                cursor: availableMonths.indexOf(selectedMonth) > 0 ? 'pointer' : 'default',
+                padding: '2px 4px',
+                display: 'flex',
+                alignItems: 'center'
+              }}
+              title="Ir para o próximo mês"
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+
           {supabaseSyncError && (
             <span style={{ color: '#fca5a5', fontSize: '11px' }}>
               (Offline / Usando cache local)
@@ -2732,7 +2908,7 @@ Exemplo do formato JSON estrito esperado (NÃO inclua marcações de markdown de
           )}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
           <div>
             <span style={{ color: '#94a3b8' }}>Última Atualização Supabase: </span>
             <strong style={{ color: '#ffffff', fontFamily: 'monospace' }}>
